@@ -61,10 +61,15 @@ fn quote(arg: &str) -> String {
     out
 }
 
+/// The current arguments as a command line, without the internal elevation flag.
+pub fn current_args() -> String {
+    std::env::args().skip(1).filter(|a| a != "--no-elevate").map(|a| quote(&a)).collect::<Vec<_>>().join(" ")
+}
+
 /// Start this exe again through UAC ("Run as administrator") with the current arguments plus `extra`.
 pub fn relaunch_elevated(extra: &[String]) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let mut params: Vec<String> = std::env::args().skip(1).map(|a| quote(&a)).collect();
+    let mut params = vec![current_args()];
     params.extend(extra.iter().map(|a| quote(a)));
     let params = params.join(" ");
     let verb = wide("runas".as_ref());

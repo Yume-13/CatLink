@@ -30,6 +30,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -46,10 +47,14 @@ import app.catlink.ui.UiState
 import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
+    private var startPending = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleIntent(intent)
+        // The launch intent is delivered again after a rotation and from Recents.
+        val fromHistory = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (savedInstanceState == null && !fromHistory) handleIntent(intent)
         setContent {
             CatLinkTheme {
                 var tick by remember { mutableIntStateOf(0) }
@@ -88,7 +93,24 @@ class MainActivity : ComponentActivity() {
 
     /** Starts the relay on the START action, which the Windows client sends through adb. */
     private fun handleIntent(intent: Intent?) {
-        if (intent?.action == "app.catlink.action.START" && !RelayService.running) RelayService.start(this)
+        if (intent?.action == "app.catlink.action.START") startRelay()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (startPending) startRelay()
+    }
+
+    /** Android refuses to start the service while the screen is off; it is started on resume then. */
+    private fun startRelay() {
+        startPending = false
+        if (RelayService.running) return
+        try {
+            RelayService.start(this)
+        } catch (e: IllegalStateException) {
+            Log.i(Relay.TAG, "relay start postponed: $e")
+            startPending = true
+        }
     }
 
     private fun refreshSoon(refresh: () -> Unit) {

@@ -28,18 +28,15 @@
 mod ui;
 
 use catlink_core::engine::{Engine, Options};
-use catlink_core::{elevate, logfile};
+use catlink_core::{elevate, instance, logfile};
 use clap::Parser;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
-use windows_sys::core::w;
+use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, FindWindowW, PostMessageW};
 
 #[derive(Parser, Debug, Clone)]
-#[command(version, about = "CatLink tray app. See catlink-cli.exe for the console version.")]
+#[command(version = catlink_core::VERSION, about = "CatLink tray app. See catlink-cli.exe for the console version.")]
 struct Args {
     /// adb serial of the phone (only needed when several devices are connected).
     #[arg(short, long)]
@@ -48,7 +45,7 @@ struct Args {
     #[arg(long)]
     adb: Option<PathBuf>,
     /// MTU of the virtual adapter.
-    #[arg(long, default_value_t = 1500)]
+    #[arg(long, default_value_t = 1500, value_parser = clap::value_parser!(u16).range(1280..))]
     mtu: u16,
     /// Route only these IPv4 prefixes instead of all traffic. Repeatable.
     #[arg(long = "route", value_name = "CIDR")]
@@ -85,19 +82,23 @@ fn main() {
         return;
     }
 
-    // Only one tray icon: a second launch just opens the existing flyout.
-    unsafe {
-        CreateMutexW(std::ptr::null(), 0, w!("Local\\CatLinkTray"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let existing = FindWindowW(ui::MAIN_CLASS, std::ptr::null());
-            if !existing.is_null() {
+    // One running copy: a second launch opens the tray app's flyout, or reports why it cannot.
+    let Some(instance) = instance::claim() else {
+        let existing = unsafe { FindWindowW(ui::MAIN_CLASS, std::ptr::null()) };
+        if existing.is_null() {
+            ui::error_box("CatLink is already running in a console window, or is still closing.\n\nClose the console window or try again in a moment.");
+        } else {
+            unsafe {
+                AllowSetForegroundWindow(ASFW_ANY);
                 PostMessageW(existing, ui::WM_SHOW_FLYOUT, 0, 0);
             }
-            return;
         }
-    }
+        return;
+    };
 
     if !elevate::is_elevated() && !args.no_elevate {
+        // Released for the elevated copy.
+        drop(instance);
         if elevate::relaunch_elevated(&["--no-elevate".to_string()]).is_err() {
             ui::error_box(
                 "CatLink needs administrator rights to create its network adapter.\n\nRun it again and choose Yes on the Windows prompt.",
@@ -108,7 +109,7 @@ fn main() {
 
     let level = if args.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
     let _ = logfile::init(level);
-    log::info!("CatLink {} starting", option_env!("CATLINK_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")));
+    log::info!("CatLink {} starting", catlink_core::VERSION);
 
     let engine = Engine::new();
     let opts = Options {

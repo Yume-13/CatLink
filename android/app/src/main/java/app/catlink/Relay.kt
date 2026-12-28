@@ -29,12 +29,12 @@ import android.net.ConnectivityManager
 import android.net.DnsResolver
 import android.net.LocalServerSocket
 import android.net.LocalSocket
-import android.net.LocalSocketAddress
 import android.net.Network
 import android.os.Build
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
-import android.system.StructTimeval
+import android.system.StructPollfd
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.DataInputStream
@@ -51,15 +51,19 @@ import java.net.InetSocketAddress
 import java.net.NoRouteToHostException
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Accepts streams from the PC (via `adb forward tcp:N localabstract:catlink`) and
  * opens the real connections from this app. See windows/src/proto.rs for the format.
+ * [onHello] runs at each health check from the PC.
  */
-class Relay(private val context: Context) {
+class Relay(private val context: Context, private val onHello: () -> Unit) {
     companion object {
         const val TAG = "CatLink"
         const val SOCKET_NAME = "catlink"
@@ -82,6 +86,11 @@ class Relay(private val context: Context) {
 
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val UDP_IDLE_MS = 120_000
+        private const val BUFFER_SIZE = 16 * 1024
+        /** Each open TCP or UDP connection uses two threads. */
+        private const val MAX_CONNECTIONS = 1000
+        /** Lower for UDP, whose flows stay open while idle, so TCP and DNS keep working. */
+        private const val MAX_WITH_UDP = 750
 
         /** adbd runs as shell (2000), or root (0) after `adb root`. */
         private val ALLOWED_UIDS = setOf(0, 2000)
@@ -90,6 +99,17 @@ class Relay(private val context: Context) {
     private val pool: ExecutorService = Executors.newCachedThreadPool { r ->
         Thread(r, "catlink-io").apply { isDaemon = true }
     }
+    /** Drops tasks that arrive after [stop] or when no thread can be created. */
+    private val resolverExecutor = Executor { r ->
+        try {
+            pool.execute(r)
+        } catch (_: RejectedExecutionException) {
+        } catch (e: OutOfMemoryError) {
+            Log.w(TAG, "too many connections", e)
+        }
+    }
+    private val clients: MutableSet<LocalSocket> = ConcurrentHashMap.newKeySet()
+    private val remotes: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
     private var server: LocalServerSocket? = null
     @Volatile private var running = false
 
@@ -104,10 +124,10 @@ class Relay(private val context: Context) {
     fun stop() {
         if (!running) return
         running = false
-        // LocalServerSocket.close() does not wake a blocked accept(); poke it.
+        // LocalServerSocket.close() does not wake a blocked accept().
         try {
-            LocalSocket().use { it.connect(LocalSocketAddress(SOCKET_NAME)) }
-        } catch (_: IOException) {
+            server?.let { Os.shutdown(it.fileDescriptor, OsConstants.SHUT_RDWR) }
+        } catch (_: ErrnoException) {
         }
         try {
             server?.close()
@@ -115,6 +135,13 @@ class Relay(private val context: Context) {
         }
         server = null
         pool.shutdownNow()
+        for (r in remotes) {
+            try { r.close() } catch (_: IOException) {}
+        }
+        // Shutting a socket down also wakes the threads blocked on it.
+        for (c in clients) {
+            try { c.shutdownInput(); c.shutdownOutput() } catch (_: IOException) {}
+        }
     }
 
     private fun acceptLoop() {
@@ -123,8 +150,10 @@ class Relay(private val context: Context) {
             val client = try {
                 srv.accept()
             } catch (e: IOException) {
-                if (running) Log.w(TAG, "accept failed", e)
-                break
+                if (!running) break
+                Log.w(TAG, "accept failed", e)
+                Thread.sleep(100)
+                continue
             }
             if (!running) {
                 client.close(); break
@@ -137,7 +166,10 @@ class Relay(private val context: Context) {
             }
             try {
                 pool.execute { handle(client) }
-            } catch (_: Exception) {
+            } catch (_: RejectedExecutionException) {
+                client.close()
+            } catch (e: OutOfMemoryError) {
+                Log.w(TAG, "too many connections", e)
                 client.close()
             }
         }
@@ -145,8 +177,10 @@ class Relay(private val context: Context) {
 
     private fun handle(client: LocalSocket) {
         RelayStats.markPeer()
+        clients.add(client)
         try {
-            val input = DataInputStream(BufferedInputStream(client.inputStream, 64 * 1024))
+            if (!running) return
+            val input = DataInputStream(BufferedInputStream(client.inputStream, 4 * 1024))
             val output = client.outputStream
             val magic = ByteArray(4)
             input.readFully(magic)
@@ -167,29 +201,36 @@ class Relay(private val context: Context) {
             when (kind) {
                 KIND_HELLO -> {
                     // The PC uses the port field for flags: bit 0 = connected over Wi-Fi (wireless debugging or adb tcpip).
+                    onHello()
                     Uplink.onHello(port and 1 != 0)
-                    Uplink.update(context, RelayService.running)
+                    Uplink.update(context)
                     output.write(ST_OK)
                     writeFrame(output, describe().toByteArray())
                 }
-                KIND_TCP -> counted { relayTcp(input, output, client, InetSocketAddress(ip, port)) }
-                KIND_UDP -> counted { relayUdp(input, output, InetSocketAddress(ip, port)) }
-                KIND_DNS -> counted { relayDns(input, output) }
+                KIND_TCP -> counted(output) { relayTcp(input, output, client, InetSocketAddress(ip, port)) }
+                KIND_UDP -> counted(output, MAX_WITH_UDP) { relayUdp(input, output, InetSocketAddress(ip, port)) }
+                KIND_DNS -> counted(output) { relayDns(input, output) }
                 KIND_ICMP -> relayPing(input, output, ip)
                 else -> output.write(ST_BAD_REQUEST)
             }
         } catch (_: EOFException) {
         } catch (e: IOException) {
             Log.d(TAG, "stream ended: $e")
+        } catch (_: RejectedExecutionException) {
+            // stopped while the connection was being opened
+        } catch (e: OutOfMemoryError) {
+            Log.w(TAG, "too many connections", e)
         } finally {
+            clients.remove(client)
+            // close() alone does not end the stream while another thread is reading it.
+            try { client.shutdownInput(); client.shutdownOutput() } catch (_: IOException) {}
             try { client.close() } catch (_: IOException) {}
         }
     }
 
-    private inline fun counted(block: () -> Unit) {
-        RelayStats.active.incrementAndGet()
-        RelayStats.total.incrementAndGet()
-        try { block() } finally { RelayStats.active.decrementAndGet() }
+    private inline fun counted(output: OutputStream, limit: Int = MAX_CONNECTIONS, block: () -> Unit) {
+        val active = RelayStats.active.incrementAndGet()
+        try { if (active <= limit) block() else output.write(ST_FAILED) } finally { RelayStats.active.decrementAndGet() }
     }
 
     /** key=value lines; the PC shows these in its tray flyout. */
@@ -198,12 +239,18 @@ class Relay(private val context: Context) {
         val maker = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
         val model = if (Build.MODEL.startsWith(maker, ignoreCase = true)) Build.MODEL else "$maker ${Build.MODEL}"
         return listOf(
-            "version=${BuildConfigCompat.versionName(context)}",
+            "version=${versionName()}",
             "model=$model",
             "android=${Build.VERSION.RELEASE}",
             "network=${net.kind.label}",
             "carrier=${net.carrier}",
         ).joinToString("\n")
+    }
+
+    private fun versionName(): String = try {
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
+    } catch (_: Exception) {
+        "?"
     }
 
     private fun statusFor(e: IOException): Int = when (e) {
@@ -217,7 +264,9 @@ class Relay(private val context: Context) {
 
     private fun relayTcp(input: InputStream, output: OutputStream, client: LocalSocket, dst: InetSocketAddress) {
         val remote = Socket()
+        remotes.add(remote)
         try {
+            if (!running) return
             try {
                 Uplink.network()?.bindSocket(remote)
                 remote.tcpNoDelay = true
@@ -241,17 +290,19 @@ class Relay(private val context: Context) {
             }
             try {
                 pump(remoteIn, output, RelayStats.bytesDown)
-                client.shutdownOutput()
             } catch (_: IOException) {
             }
+            // Also after a reset, so the PC sees the end of the stream.
+            try { client.shutdownOutput() } catch (_: IOException) {}
             try { upload.get() } catch (_: Exception) {}
         } finally {
+            remotes.remove(remote)
             try { remote.close() } catch (_: IOException) {}
         }
     }
 
     private fun pump(from: InputStream, to: OutputStream, counter: AtomicLong) {
-        val buf = ByteArray(64 * 1024)
+        val buf = ByteArray(BUFFER_SIZE)
         while (true) {
             val n = from.read(buf)
             if (n < 0) return
@@ -279,16 +330,14 @@ class Relay(private val context: Context) {
     // ---- UDP ---------------------------------------------------------------
 
     private fun relayUdp(input: DataInputStream, output: OutputStream, dst: InetSocketAddress) {
-        val sock = try {
-            DatagramSocket().apply {
-                Uplink.network()?.bindSocket(this)
-                connect(dst)
-                soTimeout = UDP_IDLE_MS
+        DatagramSocket().use { sock ->
+            try {
+                Uplink.network()?.bindSocket(sock)
+                sock.connect(dst)
+                sock.soTimeout = UDP_IDLE_MS
+            } catch (_: IOException) {
+                output.write(ST_UNREACHABLE); return
             }
-        } catch (_: IOException) {
-            output.write(ST_UNREACHABLE); return
-        }
-        sock.use {
             output.write(ST_OK)
             output.flush()
             val upload = pool.submit {
@@ -302,7 +351,7 @@ class Relay(private val context: Context) {
                 }
                 sock.close()
             }
-            val buf = ByteArray(65535)
+            val buf = ByteArray(BUFFER_SIZE)
             try {
                 while (!sock.isClosed) {
                     val p = DatagramPacket(buf, buf.size)
@@ -328,6 +377,7 @@ class Relay(private val context: Context) {
             if (query.size < 12) continue
             RelayStats.bytesUp.addAndGet(query.size.toLong())
             resolve(query) { answer ->
+                if (answer.size < 12) return@resolve
                 // Keep the transaction id the PC used.
                 answer[0] = query[0]; answer[1] = query[1]
                 try {
@@ -343,7 +393,7 @@ class Relay(private val context: Context) {
         val net = Uplink.network()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             DnsResolver.getInstance().rawQuery(
-                net, query, DnsResolver.FLAG_EMPTY, pool, null,
+                net, query, DnsResolver.FLAG_EMPTY, resolverExecutor, null,
                 object : DnsResolver.Callback<ByteArray> {
                     override fun onAnswer(answer: ByteArray, rcode: Int) = done(answer)
                     override fun onError(error: DnsResolver.DnsException) {
@@ -352,7 +402,7 @@ class Relay(private val context: Context) {
                     }
                 })
         } else {
-            pool.execute { plainDns(query, net)?.let(done) }
+            resolverExecutor.execute { plainDns(query, net)?.let(done) }
         }
     }
 
@@ -394,11 +444,12 @@ class Relay(private val context: Context) {
             output.write(ST_OK)
             output.flush()
             val data = readFrame(input) ?: return
-            Os.setsockoptTimeval(fd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVTIMEO, StructTimeval.fromMillis(4000))
             val packet = ByteArray(8 + data.size)
             packet[0] = 8 // echo request; the kernel fills in id and checksum, seq stays 0
             System.arraycopy(data, 0, packet, 8, data.size)
             Os.sendto(fd, packet, 0, packet.size, 0, ip, 0)
+            val readable = StructPollfd().apply { this.fd = fd; events = OsConstants.POLLIN.toShort() }
+            if (Os.poll(arrayOf(readable), 4000) == 0) return
             val reply = ByteArray(8 + data.size + 64)
             val n = Os.recvfrom(fd, reply, 0, reply.size, 0, null)
             if (n >= 8 && reply[0].toInt() == 0) {
@@ -409,13 +460,5 @@ class Relay(private val context: Context) {
         } finally {
             try { Os.close(fd) } catch (_: Exception) {}
         }
-    }
-}
-
-object BuildConfigCompat {
-    fun versionName(context: Context): String = try {
-        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
-    } catch (_: Exception) {
-        "?"
     }
 }

@@ -37,7 +37,7 @@ android {
         minSdk = 26
         targetSdk = 35
         // -PcatlinkVersion=MAJOR.MINOR.PATCH; versionCode = MAJOR*10000 + MINOR*100 + PATCH.
-        val version = (project.findProperty("catlinkVersion") as String?) ?: "0.1.0"
+        val version = (project.findProperty("catlinkVersion") as String?) ?: "0.2.0"
         val (major, minor, patch) = version.split(".").map { it.toInt() }
         versionCode = major * 10000 + minor * 100 + patch
         versionName = version

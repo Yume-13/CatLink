@@ -25,14 +25,15 @@
 
 use anyhow::Result;
 use catlink_core::engine::{self, Engine, Options, State};
-use catlink_core::{adb, check, elevate, proto};
+use catlink_core::{adb, check, elevate, instance, proto};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
+use tokio::signal::windows;
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "catlink-cli", version, about = "Use an Android phone's internet over USB debugging (console version).")]
+#[command(name = "catlink-cli", version = catlink_core::VERSION, about = "Use an Android phone's internet over USB debugging (console version).")]
 struct Args {
     /// adb serial of the phone (only needed when several devices are connected).
     #[arg(short, long)]
@@ -41,7 +42,7 @@ struct Args {
     #[arg(long)]
     adb: Option<PathBuf>,
     /// MTU of the virtual adapter.
-    #[arg(long, default_value_t = 1500)]
+    #[arg(long, default_value_t = 1500, value_parser = clap::value_parser!(u16).range(1280..))]
     mtu: u16,
     /// Route only these IPv4 prefixes (e.g. 1.1.1.0/24) instead of all traffic. Repeatable.
     #[arg(long = "route", value_name = "CIDR")]
@@ -112,7 +113,7 @@ fn main() {
 
 async fn run_check(args: &Args) -> Result<()> {
     if let Some(p) = args.port {
-        return check::run(p).await;
+        return check::run(p, false).await;
     }
     let adb = adb::Adb::locate(args.adb.as_deref())?;
     let devices = adb.devices().await?;
@@ -130,18 +131,24 @@ async fn run_check(args: &Args) -> Result<()> {
         log::info!("installing the CatLink app on {serial}...");
         adb.install(&serial, &apk).await?;
     }
-    let port = adb.forward(&serial).await?;
-    if proto::hello(port, false).await.is_err() && !args.no_launch {
-        adb.start_app(&serial).await?;
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if proto::hello(port, false).await.is_ok() {
-                break;
+    let wireless = adb::is_wireless(&serial);
+    let (port, created) = adb.forward(&serial).await?;
+    let r = async {
+        if proto::hello(port, wireless).await.is_err() && !args.no_launch {
+            adb.start_app(&serial).await?;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if proto::hello(port, wireless).await.is_ok() {
+                    break;
+                }
             }
         }
+        check::run(port, wireless).await
     }
-    let r = check::run(port).await;
-    adb.remove_forward(&serial, port).await;
+    .await;
+    if created {
+        adb.remove_forward(&serial, port).await;
+    }
     r
 }
 
@@ -149,6 +156,7 @@ async fn run(args: Args) -> Result<()> {
     if args.check {
         return run_check(&args).await;
     }
+    let _instance = instance::claim().ok_or_else(|| anyhow::anyhow!("CatLink is already running"))?;
     let engine = Engine::new();
     let opts = Options {
         serial: args.serial.clone(),
@@ -166,9 +174,17 @@ async fn run(args: Args) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     let mut last = (0u64, 0u64, Instant::now());
     let mut task = std::pin::pin!(task);
+    let mut ctrl_break = windows::ctrl_break()?;
+    let mut close = windows::ctrl_close()?;
+    let mut window_closed = false;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
+            _ = ctrl_break.recv() => break,
+            _ = close.recv() => {
+                window_closed = true;
+                break;
+            }
             r = &mut task => {
                 return r?;
             }
@@ -198,5 +214,8 @@ async fn run(args: Args) -> Result<()> {
     log::info!("stopping...");
     engine.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    if window_closed {
+        std::process::exit(0);
+    }
     Ok(())
 }

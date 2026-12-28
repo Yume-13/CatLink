@@ -67,7 +67,8 @@ fn first_a(resp: &[u8]) -> Option<Ipv4Addr> {
         let len = u16::from_be_bytes([*resp.get(i + 8)?, *resp.get(i + 9)?]) as usize;
         i += 10;
         if typ == 1 && len == 4 {
-            return Some(Ipv4Addr::new(resp[i], resp[i + 1], resp[i + 2], resp[i + 3]));
+            let a: [u8; 4] = resp.get(i..i + 4)?.try_into().ok()?;
+            return Some(a.into());
         }
         i += len;
     }
@@ -78,10 +79,10 @@ async fn with_timeout<T>(secs: u64, f: impl std::future::Future<Output = Result<
     tokio::time::timeout(Duration::from_secs(secs), f).await.context("timed out")?
 }
 
-pub async fn run(port: u16) -> Result<()> {
+pub async fn run(port: u16, wireless: bool) -> Result<()> {
     let mut failures = 0;
 
-    let info = crate::engine::PhoneInfo::parse(&proto::hello(port, false).await?);
+    let info = crate::engine::PhoneInfo::parse(&proto::hello(port, wireless).await?);
     println!("phone          {} ({})", info.summary(), info.via());
 
     // DNS through the phone's resolver.

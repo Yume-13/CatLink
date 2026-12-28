@@ -22,12 +22,21 @@
 
 //! CatLink core: shared by the tray app (`catlink.exe`) and the console tool (`catlink-cli.exe`).
 
+/// Version of the release, or of the package in local builds.
+pub const VERSION: &str = match option_env!("CATLINK_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub mod adb;
 pub mod check;
 pub mod elevate;
 pub mod engine;
+pub mod instance;
 pub mod logfile;
 pub mod net;
 pub mod proto;
 pub mod relay;
+pub mod settings;
+pub mod startup;
 pub mod wifi;

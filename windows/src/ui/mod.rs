@@ -30,13 +30,14 @@ pub mod preview;
 pub mod theme;
 
 use catlink_core::engine::{Engine, Severity, State, human_duration, human_rate};
+use catlink_core::startup;
 use flyout::{Fonts, HISTORY, Hit, ViewModel};
 use gdi::{hicon_from_pixmap, wide};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use theme::Theme;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
@@ -62,6 +63,8 @@ const MENU_LOG: usize = 12;
 const MENU_QUIT: usize = 13;
 const MENU_PAIR: usize = 14;
 const MENU_WIFI: usize = 15;
+const MENU_FORCE: usize = 16;
+const MENU_STARTUP: usize = 17;
 
 pub const MAIN_CLASS: windows_sys::core::PCWSTR = w!("CatLinkTrayWindow");
 const FLYOUT_CLASS: windows_sys::core::PCWSTR = w!("CatLinkFlyout");
@@ -89,6 +92,8 @@ struct App {
     tip: String,
     last_state: State,
     taskbar_created: u32,
+    /// False until the icon is accepted; at sign-in the taskbar may not exist yet.
+    tray_added: bool,
 }
 
 thread_local! {
@@ -156,7 +161,8 @@ impl App {
         nid.hIcon = self.icon;
         copy_wide(&mut nid.szTip, &self.tip);
         unsafe {
-            Shell_NotifyIconW(NIM_ADD, &nid);
+            // Adding fails when the icon is already there, in which case it is updated instead.
+            self.tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0 || Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
             nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             Shell_NotifyIconW(NIM_SETVERSION, &nid);
         }
@@ -182,6 +188,9 @@ impl App {
 
     /// Once a second: sample throughput, refresh icon/tooltip, notify on state changes.
     fn tick(&mut self) {
+        if !self.tray_added {
+            self.add_tray();
+        }
         let sh = &self.engine.shared;
         let (up, down) = (sh.bytes_up.load(Relaxed), sh.bytes_down.load(Relaxed));
         let dt = self.last_sample.elapsed().as_secs_f64().max(0.2);
@@ -532,10 +541,23 @@ fn quit() {
     }
 }
 
+fn set_startup(on: bool) {
+    match startup::set_enabled(on) {
+        Ok(()) => log::info!("start with Windows: {}", if on { "on" } else { "off" }),
+        Err(e) => {
+            log::warn!("{e:#}");
+            with_app(|a| a.notify("CatLink", "Couldn\u{2019}t change the startup setting. Open the log file for details."));
+        }
+    }
+}
+
 fn show_menu(anchor: POINT) {
-    let Some((main, st, enabled)) = with_app(|a| (a.main, a.engine.status(), a.engine.is_enabled())) else {
+    let Some((main, st, enabled, force)) =
+        with_app(|a| (a.main, a.engine.status(), a.engine.is_enabled(), a.engine.force_catlink()))
+    else {
         return;
     };
+    let at_startup = startup::is_enabled();
     let state = st.state.clone();
     unsafe {
         let menu = CreatePopupMenu();
@@ -555,6 +577,10 @@ fn show_menu(anchor: POINT) {
         let usb = state == State::Connected && !st.wireless;
         AppendMenuW(menu, MF_STRING | if usb { 0 } else { MF_GRAYED }, MENU_WIFI, w!("Switch this phone to Wi-Fi"));
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        let check = |on: bool| MF_STRING | if on { MF_CHECKED } else { 0 };
+        AppendMenuW(menu, check(force), MENU_FORCE, w!("Force CatLink routing"));
+        AppendMenuW(menu, check(at_startup), MENU_STARTUP, w!("Start CatLink when Windows starts"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, MENU_LOG, w!("Open log file"));
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit CatLink"));
@@ -571,6 +597,10 @@ fn show_menu(anchor: POINT) {
             MENU_WIFI => {
                 with_app(|a| a.engine.switch_to_wifi());
             }
+            MENU_FORCE => {
+                with_app(|a| a.engine.set_force_catlink(!force));
+            }
+            MENU_STARTUP => set_startup(!at_startup),
             MENU_QUIT => quit(),
             _ => {}
         }
@@ -617,6 +647,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 a.apply_flyout_theme();
             });
             enable_dark_menus();
+            0
+        }
+        WM_ENDSESSION if wparam != 0 => {
+            // Windows ends the process soon after this returns.
+            if let Some(engine) = with_app(|a| a.engine.clone()) {
+                engine.shutdown();
+                engine.wait_finished(Duration::from_secs(4));
+            }
             0
         }
         WM_DESTROY => {
@@ -707,6 +745,10 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
             0
         }
+        WM_CLOSE => {
+            close_flyout();
+            0
+        }
         WM_KEYDOWN if wparam == VK_ESCAPE as usize => {
             close_flyout();
             0
@@ -726,9 +768,11 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             // Dragged onto a monitor with a different scale: redraw at the new size.
             let s = (wparam & 0xffff) as f32 / 96.0;
             with_app(|a| set_flyout_scale(a, s));
+            // The suggested size is wrong if the window was already sized for the new monitor.
+            let (w, h) = ((flyout::WIDTH * s).round() as i32, (flyout::HEIGHT * s).round() as i32);
             let r = unsafe { &*(lparam as *const RECT) };
             unsafe {
-                SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
@@ -819,7 +863,12 @@ pub fn run(engine: Arc<Engine>) {
             tip: "CatLink \u{2013} Starting".into(),
             last_state: State::Starting,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            tray_added: false,
         };
+        // Explorer and a second launch run unelevated; their messages to elevated windows are blocked by default.
+        ChangeWindowMessageFilterEx(main, app.taskbar_created, MSGFLT_ALLOW, std::ptr::null_mut());
+        ChangeWindowMessageFilterEx(main, WM_SETTINGCHANGE, MSGFLT_ALLOW, std::ptr::null_mut());
+        ChangeWindowMessageFilterEx(main, WM_SHOW_FLYOUT, MSGFLT_ALLOW, std::ptr::null_mut());
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| {
             a.update_icon(Severity::Warning, 0);

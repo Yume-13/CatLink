@@ -41,11 +41,13 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
-/** Foreground service that keeps the relay alive while the screen is off. */
+/** Foreground service that runs the relay and keeps the phone awake while the PC is connected. */
 class RelayService : Service() {
     companion object {
         private const val CHANNEL = "relay"
         private const val NOTIFICATION_ID = 1
+        /** Renewed at each hello from the PC, sent every 2 s. */
+        private const val WAKE_LOCK_MS = 10_000L
         const val ACTION_STOP = "app.catlink.action.STOP"
 
         @Volatile var running = false
@@ -69,6 +71,13 @@ class RelayService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW)
+        )
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
@@ -78,17 +87,18 @@ class RelayService : Service() {
         if (relay == null) {
             try {
                 RelayStats.reset()
-                relay = Relay(this).also { it.start() }
+                val lock = getSystemService(PowerManager::class.java)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CatLink::relay")
+                    .apply { setReferenceCounted(false) }
+                wakeLock = lock
+                relay = Relay(this) { lock.acquire(WAKE_LOCK_MS) }.also { it.start() }
                 running = true
                 lastError = null
-                wakeLock = getSystemService(PowerManager::class.java)
-                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CatLink::relay")
-                    .apply { setReferenceCounted(false); acquire() }
                 var tick = 0
                 sampler = Executors.newSingleThreadScheduledExecutor().apply {
                     scheduleAtFixedRate({
                         RelayStats.sample()
-                        Uplink.update(this@RelayService, true)
+                        Uplink.update(this@RelayService)
                         if (tick++ % 2 == 0) refreshNotification()
                     }, 1, 1, TimeUnit.SECONDS)
                 }
@@ -102,12 +112,17 @@ class RelayService : Service() {
     }
 
     override fun onDestroy() {
-        sampler?.shutdownNow()
+        sampler?.let {
+            it.shutdownNow()
+            try { it.awaitTermination(1, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
+        }
         sampler = null
+        // A last refresh can post the notification again after Android has removed it.
+        getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
         relay?.stop()
         relay = null
         running = false
-        Uplink.update(this, false)
+        Uplink.update(this)
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         super.onDestroy()
@@ -134,10 +149,6 @@ class RelayService : Service() {
         }
 
     private fun buildNotification(): Notification {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW)
-        )
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )

@@ -38,7 +38,7 @@ import android.util.Log
  * By default this is Android's default network. While the PC is connected over wireless
  * debugging and the "Use mobile data over Wi-Fi" setting is on, mobile data is requested
  * and every relayed socket is bound to it, falling back to the default network when
- * mobile data is unavailable.
+ * mobile data is unavailable or a VPN is active on the phone.
  */
 object Uplink {
     private const val PREFS = "catlink"
@@ -63,19 +63,24 @@ object Uplink {
 
     fun setMobileOverWifi(context: Context, on: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_MOBILE_OVER_WIFI, on).apply()
-        update(context, RelayService.running)
+        update(context)
     }
 
-    private fun wanted(context: Context, running: Boolean) = running && wirelessLink() && mobileOverWifi(context)
+    private fun wanted(context: Context) =
+        RelayService.running && wirelessLink() && mobileOverWifi(context) && !vpnActive(context)
+
+    /** Unless the VPN allows bypass, Android refuses to bind the app's sockets to another network. */
+    private fun vpnActive(context: Context): Boolean =
+        NetInfo.activeCapabilities(context)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
 
     /**
      * Requests mobile data while it is wanted and releases it otherwise. Called once a
      * second by the service and whenever the link type or setting changes.
      */
     @Synchronized
-    fun update(context: Context, running: Boolean) {
+    fun update(context: Context) {
         val cm = context.getSystemService(ConnectivityManager::class.java)
-        if (wanted(context, running)) {
+        if (wanted(context)) {
             if (callback == null) {
                 val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {

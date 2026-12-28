@@ -25,14 +25,24 @@
 use crate::net::GATEWAY_IP;
 use crate::proto::{self, KIND_DNS, KIND_ICMP, KIND_TCP, KIND_UDP};
 use ipstack::{IpNumber, IpStack, IpStackConfig, IpStackStream, IpStackTcpStream, IpStackUdpStream, IpStackUnknownTransport, TcpConfig};
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering::Relaxed};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+/// Time after which ipstack resets an unused TCP stream.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a flow is kept for a PC app that has not closed its side.
+const IDLE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long a flow is kept for the PC app after an error.
+const ERROR_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct Shared {
@@ -40,8 +50,6 @@ pub struct Shared {
     pub port: AtomicU16,
     pub tcp_active: AtomicU64,
     pub udp_active: AtomicU64,
-    pub tcp_total: AtomicU64,
-    pub failed_total: AtomicU64,
     pub bytes_up: AtomicU64,
     pub bytes_down: AtomicU64,
 }
@@ -124,21 +132,26 @@ where
     cfg.mtu(mtu)?;
     cfg.udp_timeout(Duration::from_secs(90));
     let mut tcp = TcpConfig::default();
-    // Idle timeout after which ipstack closes a TCP session (2 h).
-    tcp.timeout = Duration::from_secs(2 * 60 * 60);
+    tcp.timeout = STREAM_TIMEOUT;
     cfg.with_tcp_config(tcp);
     let mut stack = IpStack::new(cfg, device);
+    // Dropped with the stack, which ends the remaining flows.
+    let mut flows = JoinSet::new();
     loop {
-        match stack.accept().await? {
+        let stream = tokio::select! {
+            s = stack.accept() => s?,
+            Some(_) = flows.join_next() => continue,
+        };
+        match stream {
             IpStackStream::Tcp(t) => {
-                tokio::spawn(handle_tcp(t, shared.clone()));
+                flows.spawn(handle_tcp(t, shared.clone()));
             }
             IpStackStream::Udp(u) => {
-                tokio::spawn(handle_udp(u, shared.clone()));
+                flows.spawn(handle_udp(u, mtu, shared.clone()));
             }
             IpStackStream::UnknownTransport(u) => {
                 if u.ip_protocol() == IpNumber::ICMP && u.dst_addr().is_ipv4() {
-                    tokio::spawn(handle_ping(u, shared.clone()));
+                    flows.spawn(handle_ping(u, shared.clone()));
                 } else {
                     log::trace!("ignoring IP protocol {:?} to {}", u.ip_protocol(), u.dst_addr());
                 }
@@ -150,18 +163,21 @@ where
 
 async fn handle_tcp(t: IpStackTcpStream, shared: Arc<Shared>) {
     let dst = t.peer_addr();
-    let Some(port) = shared.port() else {
+    // DNS over TCP frames its messages like the phone link does.
+    let kind = match dst.ip() == IpAddr::V4(GATEWAY_IP) {
+        false => Some(KIND_TCP),
+        true if dst.port() == 53 => Some(KIND_DNS),
+        true => None,
+    };
+    let (Some(port), Some(kind), false) = (shared.port(), kind, is_local_only(dst.ip())) else {
+        // A stream dropped before its handshake is done leaves the PC app without an answer.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         return;
     };
-    if is_local_only(dst.ip()) || dst.ip() == IpAddr::V4(GATEWAY_IP) {
-        return;
-    }
-    let _g = Gauge::new(&shared.tcp_active);
-    shared.tcp_total.fetch_add(1, Relaxed);
-    let phone = match proto::open(port, KIND_TCP, dst).await {
+    let gauge = Gauge::new(&shared.tcp_active);
+    let phone = match proto::open(port, kind, dst).await {
         Ok(s) => s,
         Err(e) => {
-            shared.failed_total.fetch_add(1, Relaxed);
             log::debug!("tcp {dst}: {e}");
             return;
         }
@@ -169,37 +185,140 @@ async fn handle_tcp(t: IpStackTcpStream, shared: Arc<Shared>) {
     log::debug!("tcp {} -> {dst} open", t.local_addr());
     let phone = Counted { inner: phone, shared: shared.clone() };
     let (pr, mut pw) = tokio::io::split(phone);
-    let (tr, mut tw) = tokio::io::split(t);
+    let pc = PcStream(Arc::new(Mutex::new(t)));
+    let mut tw = pc.clone();
     let mut pr = BufReader::with_capacity(64 * 1024, pr);
-    let mut tr = BufReader::with_capacity(64 * 1024, tr);
-    // A PC-side FIN is not forwarded (adb streams have no half-close); receiving
-    // continues until the server side finishes.
-    let mut up = std::pin::pin!(async {
+    let mut tr = BufReader::with_capacity(64 * 1024, pc.clone());
+    let (up_ended, mut up_end) = watch::channel(false);
+    let up = async {
         let r = tokio::io::copy_buf(&mut tr, &mut pw).await;
         let _ = pw.flush().await;
+        up_ended.send_replace(true);
         r
-    });
-    let mut down = std::pin::pin!(async {
-        let r = tokio::io::copy_buf(&mut pr, &mut tw).await;
-        let _ = tw.shutdown().await;
-        r
-    });
-    tokio::select! {
-        r = &mut down => {
-            log::debug!("tcp {dst}: server side done ({r:?})");
-            // Allow the PC app a short time to finish and close too.
-            let _ = tokio::time::timeout(Duration::from_secs(10), &mut up).await;
-        }
-        r = &mut up => {
-            log::debug!("tcp {dst}: PC side done ({r:?})");
-            if r.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(120), &mut down).await;
+    };
+    // A PC-side FIN is not forwarded (adb streams have no half-close); receiving continues
+    // until the server side finishes or falls silent.
+    let down = async {
+        let r = async {
+            loop {
+                let buf = tokio::select! {
+                    r = pr.fill_buf() => r?,
+                    _ = silence_after(&mut up_end) => return Err(io::ErrorKind::TimedOut.into()),
+                };
+                if buf.is_empty() {
+                    return Ok::<_, io::Error>(());
+                }
+                tw.write_all(buf).await?;
+                let n = buf.len();
+                pr.consume(n);
             }
         }
+        .await;
+        // After an error the PC may not confirm the close.
+        let limit = if r.is_ok() { Duration::MAX } else { ERROR_LIMIT };
+        let _ = tokio::time::timeout(limit, tw.shutdown()).await;
+        r
+    };
+    let flow = async {
+        let (mut up, mut down) = (std::pin::pin!(up), std::pin::pin!(down));
+        tokio::select! {
+            r = &mut down => {
+                log::debug!("tcp {dst}: server side done ({r:?})");
+                drop(gauge);
+                // The PC app may keep its side open after the server has closed.
+                let limit = if r.is_ok() { IDLE_LIMIT } else { ERROR_LIMIT };
+                tokio::time::timeout(limit, &mut up).await.unwrap_or(Ok(0))
+            }
+            r = &mut up => {
+                log::debug!("tcp {dst}: PC side done ({r:?})");
+                if pc.touch().await {
+                    let _ = (&mut down).await;
+                }
+                drop(gauge);
+                r
+            }
+        }
+    };
+    let up_result = tokio::select! {
+        biased;
+        _ = pc.keep_alive() => return,
+        r = flow => r,
+    };
+    if up_result.is_err() {
+        // The PC sent data after the phone's side closed.
+        pc.reset().await;
     }
 }
 
-async fn handle_udp(udp: IpStackUdpStream, shared: Arc<Shared>) {
+/// Completes when nothing has arrived for a while after the PC side ended.
+async fn silence_after(up_end: &mut watch::Receiver<bool>) {
+    let _ = up_end.wait_for(|ended| *ended).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+}
+
+/// The PC's end of a TCP flow. ipstack resets a stream that is not read or written for
+/// `STREAM_TIMEOUT`, so open flows are refreshed with an empty segment.
+#[derive(Clone)]
+struct PcStream(Arc<Mutex<IpStackTcpStream>>);
+
+impl PcStream {
+    async fn keep_alive(&self) {
+        loop {
+            tokio::time::sleep(STREAM_TIMEOUT / 3).await;
+            self.touch().await;
+        }
+    }
+
+    /// Sends an empty segment. Returns whether the connection still exists.
+    async fn touch(&self) -> bool {
+        poll_fn(|cx| {
+            let r = Pin::new(&mut *self.0.lock().unwrap()).poll_write(cx, &[]);
+            Poll::Ready(!matches!(r, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe))
+        })
+        .await
+    }
+
+    /// Let the stream time out, which sends a RST to the PC app.
+    async fn reset(mut self) {
+        tokio::time::sleep(STREAM_TIMEOUT + Duration::from_secs(1)).await;
+        let mut buf = vec![0; 16 * 1024];
+        while matches!(self.read(&mut buf).await, Ok(n) if n > 0) {}
+    }
+}
+
+impl AsyncRead for PcStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PcStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_shutdown(cx)
+    }
+}
+
+/// Forwards datagrams, including empty ones, from the PC to the phone.
+async fn udp_up<R, W>(mut from: R, mut to: W, shared: &Shared) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 65535];
+    loop {
+        let n = from.read(&mut buf).await?;
+        proto::write_frame(&mut to, &buf[..n]).await?;
+        shared.bytes_up.fetch_add(n as u64, Relaxed);
+    }
+}
+
+async fn handle_udp(udp: IpStackUdpStream, mtu: u16, shared: Arc<Shared>) {
     let dst = udp.peer_addr();
     let Some(port) = shared.port() else {
         return;
@@ -220,32 +339,26 @@ async fn handle_udp(udp: IpStackUdpStream, shared: Arc<Shared>) {
     let phone = match proto::open(port, kind, dst).await {
         Ok(s) => s,
         Err(e) => {
-            shared.failed_total.fetch_add(1, Relaxed);
             log::debug!("udp {dst}: {e}");
             return;
         }
     };
-    let (mut pr, mut pw) = phone.into_split();
-    let (mut ur, mut uw) = tokio::io::split(udp);
-    let sh = shared.clone();
-    let up = async move {
-        let mut buf = vec![0u8; 65535];
-        loop {
-            let n = ur.read(&mut buf).await?;
-            if n == 0 {
-                return Ok::<_, io::Error>(());
-            }
-            log::trace!("udp {dst}: {n} bytes up");
-            proto::write_frame(&mut pw, &buf[..n]).await?;
-            sh.bytes_up.fetch_add(n as u64, Relaxed);
-        }
-    };
+    let (mut pr, pw) = phone.into_split();
+    let (ur, mut uw) = tokio::io::split(udp);
+    let up = udp_up(ur, pw, &shared);
     let down = async {
         let mut buf = Vec::new();
         while let Some(n) = proto::read_frame(&mut pr, &mut buf).await? {
-            // One write == one datagram, so never use write_all here.
             log::trace!("udp {dst}: {n} bytes down");
-            uw.write(&buf[..n]).await?;
+            // Longer datagrams are cut to the MTU; the TC bit makes DNS clients retry over TCP.
+            if kind == KIND_DNS && n > usize::from(mtu) - 28 {
+                buf[2] |= 2;
+            }
+            // One write == one datagram, so never use write_all here.
+            let sent = uw.write(&buf[..n]).await?;
+            if sent < n {
+                log::debug!("udp {dst}: datagram cut from {n} to {sent} bytes");
+            }
             shared.bytes_down.fetch_add(n as u64, Relaxed);
         }
         Ok::<_, io::Error>(())

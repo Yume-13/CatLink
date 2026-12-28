@@ -47,7 +47,9 @@ impl log::Log for FileLogger {
     }
 
     fn log(&self, r: &log::Record) {
-        if self.enabled(r.metadata()) {
+        // ipstack logs this once per open flow whenever the adapter is removed.
+        let removal = r.target().starts_with("ipstack") && r.args().to_string().starts_with("Failed to send session removal");
+        if self.enabled(r.metadata()) && !removal {
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())

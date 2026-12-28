@@ -40,7 +40,6 @@ object RelayStats {
     private const val PEER_TIMEOUT_MS = 8_000L
 
     val active = AtomicLong()
-    val total = AtomicLong()
     val bytesUp = AtomicLong()   // PC -> internet
     val bytesDown = AtomicLong() // internet -> PC
 
@@ -81,7 +80,7 @@ object RelayStats {
 
     @Synchronized
     fun reset() {
-        active.set(0); total.set(0); bytesUp.set(0); bytesDown.set(0)
+        bytesUp.set(0); bytesDown.set(0)
         lastPeerSeen = 0; peerSince = 0
         history = emptyList()
         lastUp = 0; lastDown = 0; lastSampleAt = 0
@@ -93,9 +92,17 @@ data class NetInfo(val kind: Kind, val carrier: String) {
     enum class Kind(val label: String) { Mobile("Mobile data"), WiFi("Wi-Fi"), Ethernet("Ethernet"), Vpn("VPN"), Other("Network"), None("No network") }
 
     companion object {
-        fun current(context: Context): NetInfo {
+        fun activeCapabilities(context: Context): NetworkCapabilities? {
             val cm = context.getSystemService(ConnectivityManager::class.java)
-            val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            return try {
+                cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            } catch (_: SecurityException) {
+                null // thrown by some Android versions despite the permission
+            }
+        }
+
+        fun current(context: Context): NetInfo {
+            val caps = activeCapabilities(context)
             val kind = when {
                 caps == null -> Kind.None
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> Kind.Vpn

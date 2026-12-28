@@ -34,6 +34,7 @@ pub const WIDTH: f32 = 360.0;
 pub const HEIGHT: f32 = 436.0;
 pub const HISTORY: usize = 60;
 
+#[derive(Clone)]
 pub struct ViewModel {
     pub state: State,
     pub severity: Severity,

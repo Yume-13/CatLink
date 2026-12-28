@@ -79,16 +79,16 @@ pub fn render(dir: &Path) -> std::io::Result<()> {
         headline: "Sharing is paused".into(),
         detail: State::Paused.hint(),
         enabled: false,
-        ..waiting_clone(&waiting)
+        ..waiting.clone()
     };
     let error = ViewModel {
         state: State::AppNotResponding,
         severity: Severity::Critical,
         headline: "The CatLink app isn\u{2019}t responding".into(),
         detail: State::AppNotResponding.hint(),
-        ..waiting_clone(&waiting)
+        ..waiting.clone()
     };
-    let pinned = ViewModel { pinned: true, ..waiting_clone(&connected) };
+    let pinned = ViewModel { pinned: true, ..connected.clone() };
     let pairing = ViewModel {
         pinned: true,
         headline: "Pair a phone over Wi-Fi".into(),
@@ -97,7 +97,7 @@ pub fn render(dir: &Path) -> std::io::Result<()> {
             qr: "WIFI:T:ADB;S:catlink-482913;P:qhzkwpemtd;;".into(),
             stage: catlink_core::engine::PairStage::Waiting,
         }),
-        ..waiting_clone(&waiting)
+        ..waiting.clone()
     };
     let fonts = Fonts::new(scale);
     let w = (flyout::WIDTH * scale).round() as i32;
@@ -180,21 +180,4 @@ pub fn render(dir: &Path) -> std::io::Result<()> {
         std::fs::write(dir.join("app-icon-sizes.png"), png)?;
     }
     Ok(())
-}
-
-fn waiting_clone(v: &ViewModel) -> ViewModel {
-    ViewModel {
-        state: v.state.clone(),
-        severity: v.severity,
-        headline: v.headline.clone(),
-        detail: v.detail.clone(),
-        history: v.history.clone(),
-        open_flows: v.open_flows,
-        latency_ms: v.latency_ms,
-        total_down: v.total_down,
-        total_up: v.total_up,
-        enabled: v.enabled,
-        pinned: v.pinned,
-        pairing: v.pairing.clone(),
-    }
 }

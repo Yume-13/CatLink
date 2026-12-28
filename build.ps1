@@ -23,14 +23,14 @@
 # Builds the Windows client and the Android app into .\dist and packages
 # .\CatLink-<version>-windows.zip.
 #
-#   .\build.ps1 [-Version 0.1.0]
+#   .\build.ps1 [-Version 0.2.0]
 #
 # Needs Rust, JDK 17 (JAVA_HOME) and an Android SDK (ANDROID_HOME, default
 # %LOCALAPPDATA%\Android\Sdk) with platform 35, build-tools and platform-tools.
 #
 # The APK is signed with the key in CATLINK_KEYSTORE (with CATLINK_KEYSTORE_PASSWORD,
 # CATLINK_KEY_ALIAS, CATLINK_KEY_PASSWORD) when set, otherwise with the debug key.
-param([string]$Version = '0.1.0')
+param([string]$Version = '0.2.0')
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must be MAJOR.MINOR.PATCH, got '$Version'." }
 $env:CATLINK_VERSION = $Version
@@ -71,7 +71,7 @@ $remap = @(
 )
 $env:CARGO_ENCODED_RUSTFLAGS = $remap -join [char]0x1f
 Push-Location (Join-Path $root 'windows')
-cargo build --release
+cargo build --release --locked
 if ($LASTEXITCODE) { throw 'cargo build failed' }
 Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
 # Licenses of the linked crates (windows\about.toml, windows\about.hbs).

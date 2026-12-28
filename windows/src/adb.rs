@@ -153,23 +153,23 @@ impl Adb {
         Ok(())
     }
 
-    /// Create (or reuse) `tcp:<port> -> localabstract:catlink` and return the local port.
-    pub async fn forward(&self, serial: &str) -> Result<u16> {
+    /// Create (or reuse) `tcp:<port> -> localabstract:catlink` and return the local port
+    /// and whether it was created.
+    pub async fn forward(&self, serial: &str) -> Result<(u16, bool)> {
         let target = format!("localabstract:{SOCKET_NAME}");
         if let Ok(list) = self.run(None, &["forward", "--list"]).await {
             for line in list.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() == 3 && parts[0] == serial && parts[2] == target {
                     if let Some(port) = parts[1].strip_prefix("tcp:").and_then(|p| p.parse().ok()) {
-                        return Ok(port);
+                        return Ok((port, false));
                     }
                 }
             }
         }
         let out = self.run(Some(serial), &["forward", "tcp:0", &target]).await?;
-        out.trim()
-            .parse::<u16>()
-            .with_context(|| format!("unexpected output from adb forward: {out:?}"))
+        let port = out.trim().parse().with_context(|| format!("unexpected output from adb forward: {out:?}"))?;
+        Ok((port, true))
     }
 
     pub async fn remove_forward(&self, serial: &str, port: u16) {

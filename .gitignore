@@ -24,7 +24,6 @@
 *.log
 
 # Editors and OS files
-.claude/
 .idea/
 .vscode/
 *.iml

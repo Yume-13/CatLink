@@ -24,11 +24,11 @@
 //! while the phone is reachable, and publishes a `Status` for the UI.
 
 use crate::relay::Shared;
-use crate::{adb, net, proto, relay, wifi};
+use crate::{adb, net, proto, relay, settings, wifi};
 use anyhow::Result;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
@@ -91,7 +91,7 @@ impl State {
             State::Unauthorized => "Unlock the phone and tap \u{201c}Allow\u{201d} on the USB debugging prompt.".into(),
             State::MultipleDevices(list) => format!("Several phones are connected ({list}). Unplug the extra ones."),
             State::AppMissing => "Install catlink.apk on the phone, or put it next to catlink.exe.".into(),
-            State::AppNotResponding => "Open CatLink on the phone and tap Start.".into(),
+            State::AppNotResponding => "Open CatLink on the phone and tap Start sharing.".into(),
             State::Connected => String::new(),
             State::Error(e) => e.clone(),
         }
@@ -203,12 +203,16 @@ pub struct Engine {
     status: Mutex<Status>,
     enabled: watch::Sender<bool>,
     shutdown: Notify,
-    stopped: Mutex<bool>,
+    stopped: AtomicBool,
+    /// Set once `run` has returned everything to normal.
+    finished: AtomicBool,
     /// The engine's runtime and adb, so the UI thread can start pairing / switching tasks.
     ctx: Mutex<Option<(tokio::runtime::Handle, adb::Adb)>>,
     pair_task: Mutex<Option<tokio::task::AbortHandle>>,
     /// One-off messages for the UI to show as notifications.
     events: Mutex<Vec<String>>,
+    /// Whether the default routes of network cards are removed while connected.
+    force_catlink: AtomicBool,
 }
 
 enum ConnectError {
@@ -233,6 +237,9 @@ struct Link {
     /// The current device is reached over Wi-Fi.
     wireless: bool,
     last_wifi_try: Option<Instant>,
+    /// Device whose relay has answered since it was plugged in or sharing was resumed. Its app is
+    /// not launched again, so a relay stopped on the phone stays stopped.
+    answered: Option<String>,
 }
 
 enum Pick {
@@ -320,7 +327,10 @@ impl Link {
         }
         let serial = match pick {
             Pick::Device(s) => s,
-            other => return Ok(other),
+            other => {
+                self.answered = None;
+                return Ok(other);
+            }
         };
         self.wireless = adb::is_wireless(&serial);
         if self.launch && !self.adb.is_installed(&serial).await? {
@@ -331,18 +341,20 @@ impl Link {
             log::info!("installing the CatLink app on {serial}...");
             self.adb.install(&serial, &apk).await?;
         }
-        let port = self.adb.forward(&serial).await?;
+        let (port, _) = self.adb.forward(&serial).await?;
         self.serial = Some(serial.clone());
         self.port = port;
         if proto::hello(port, self.wireless).await.is_ok() {
+            self.answered = Some(serial.clone());
             return Ok(Pick::Device(serial));
         }
-        if self.launch {
+        if self.launch && self.answered.as_ref() != Some(&serial) {
             self.adb.start_app(&serial).await?;
         }
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(500)).await;
             if proto::hello(port, self.wireless).await.is_ok() {
+                self.answered = Some(serial.clone());
                 return Ok(Pick::Device(serial));
             }
         }
@@ -361,6 +373,8 @@ struct Tunnel {
     stack: JoinHandle<()>,
     /// Host route that keeps traffic to a Wi-Fi phone off the CatLink adapter.
     pinned: Option<net::PinnedRoute>,
+    /// Adapter index if all traffic is routed through it, otherwise None.
+    default_route: Option<u32>,
 }
 
 impl Engine {
@@ -379,10 +393,12 @@ impl Engine {
             }),
             enabled,
             shutdown: Notify::new(),
-            stopped: Mutex::new(false),
+            stopped: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             ctx: Mutex::new(None),
             pair_task: Mutex::new(None),
             events: Mutex::new(Vec::new()),
+            force_catlink: AtomicBool::new(settings::force_catlink()),
         })
     }
 
@@ -530,14 +546,32 @@ impl Engine {
         self.enabled.send_replace(on);
     }
 
+    pub fn force_catlink(&self) -> bool {
+        self.force_catlink.load(Relaxed)
+    }
+
+    /// Save the setting; `run` applies it at the next health check.
+    pub fn set_force_catlink(&self, on: bool) {
+        self.force_catlink.store(on, Relaxed);
+        settings::set_force_catlink(on);
+    }
+
     /// Ask `run` to tear everything down and return.
     pub fn shutdown(&self) {
-        *self.stopped.lock().unwrap() = true;
+        self.stopped.store(true, Relaxed);
         self.shutdown.notify_one();
     }
 
+    /// Block until `run` has finished, up to the given time.
+    pub fn wait_finished(&self, limit: Duration) {
+        let start = Instant::now();
+        while !self.finished.load(Relaxed) && start.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn stopping(&self) -> bool {
-        *self.stopped.lock().unwrap()
+        self.stopped.load(Relaxed)
     }
 
     fn set_state(&self, state: State) {
@@ -581,7 +615,15 @@ impl Engine {
     }
 
     pub async fn run(self: Arc<Self>, opts: Options) -> Result<()> {
+        let result = self.run_until_stopped(opts).await;
+        self.finished.store(true, Relaxed);
+        result
+    }
+
+    async fn run_until_stopped(&self, opts: Options) -> Result<()> {
         let mut enabled = self.enabled.subscribe();
+        let mut forced = net::ForcedRouting::load();
+        tokio::task::block_in_place(|| forced.apply(None));
         let mut link = match opts.port {
             Some(_) => None,
             None => {
@@ -602,6 +644,7 @@ impl Engine {
                     launch: opts.launch,
                     wireless: false,
                     last_wifi_try: None,
+                    answered: None,
                 })
             }
         };
@@ -610,18 +653,33 @@ impl Engine {
 
         while !self.stopping() {
             if !*enabled.borrow_and_update() {
-                self.take_down(&mut tunnel, &mut link).await;
+                self.take_down(&mut tunnel, &mut forced, &mut link).await;
                 self.set_state(State::Paused);
-                self.pause_for(Duration::from_secs(3600), &mut enabled).await;
+                if let Some(l) = link.as_mut() {
+                    l.answered = None;
+                }
+                let wait = if forced.is_pending() { 5 } else { 3600 };
+                self.pause_for(Duration::from_secs(wait), &mut enabled).await;
                 continue;
             }
 
             let port = self.shared.port.load(Relaxed);
             if port != 0 {
+                if tunnel.as_ref().is_some_and(|t| t.stack.is_finished()) {
+                    log::warn!("the network stack stopped; reconnecting");
+                    self.take_down(&mut tunnel, &mut forced, &mut link).await;
+                    self.set_state(State::Connecting);
+                    self.pause_for(Duration::from_secs(2), &mut enabled).await;
+                    continue;
+                }
                 // Connected: health check, which also refreshes phone info and latency.
                 let t = Instant::now();
                 let wireless = link.as_ref().is_some_and(|l| l.wireless);
-                match proto::hello(port, wireless).await {
+                let hello = tokio::select! {
+                    r = proto::hello(port, wireless) => r,
+                    _ = self.shutdown.notified() => continue,
+                };
+                match hello {
                     Ok(info) => {
                         misses = 0;
                         let latency = t.elapsed().as_millis() as u32;
@@ -646,6 +704,8 @@ impl Engine {
                                 }
                             }
                         }
+                        let adapter = tunnel.as_ref().and_then(|t| t.default_route).filter(|_| self.force_catlink());
+                        tokio::task::block_in_place(|| forced.apply(adapter));
                         let serial = link.as_ref().and_then(|l| l.serial.clone());
                         self.set_connected(PhoneInfo::parse(&info), serial, latency, wireless);
                     }
@@ -654,7 +714,7 @@ impl Engine {
                         log::debug!("health check failed ({misses}): {e}");
                         if misses >= 2 {
                             log::warn!("lost the phone");
-                            self.take_down(&mut tunnel, &mut link).await;
+                            self.take_down(&mut tunnel, &mut forced, &mut link).await;
                             self.set_state(State::Connecting);
                             misses = 0;
                             continue;
@@ -666,6 +726,7 @@ impl Engine {
             }
 
             // Not connected: (re)establish the link.
+            tokio::task::block_in_place(|| forced.apply(None));
             match link.as_mut() {
                 None => {
                     // Direct --port mode.
@@ -677,10 +738,15 @@ impl Engine {
                     self.set_state(State::AppNotResponding);
                 }
                 Some(l) => {
-                    if !matches!(self.status().state, State::NoDevice | State::Unauthorized | State::Error(_)) {
+                    if matches!(self.status().state, State::Starting | State::Paused | State::Connected) {
                         self.set_state(State::Connecting);
                     }
-                    match l.connect().await {
+                    let result = tokio::select! {
+                        r = l.connect() => r,
+                        _ = self.shutdown.notified() => continue,
+                        _ = enabled.changed() => continue,
+                    };
+                    match result {
                         Ok(Pick::Device(_)) => {
                             self.shared.port.store(l.port, Relaxed);
                             continue;
@@ -697,7 +763,7 @@ impl Engine {
             self.pause_for(Duration::from_secs(2), &mut enabled).await;
         }
 
-        self.take_down(&mut tunnel, &mut link).await;
+        self.take_down(&mut tunnel, &mut forced, &mut link).await;
         Ok(())
     }
 
@@ -710,9 +776,15 @@ impl Engine {
             Some(ip) if !opts.no_routes => tokio::task::block_in_place(|| net::pin_host_route(ip)),
             _ => None,
         };
+        let default_route = (!opts.no_routes && opts.routes.is_empty()).then_some(adapter.index);
         if !opts.no_routes {
             let prefixes = if opts.routes.is_empty() { net::default_prefixes() } else { opts.routes.clone() };
-            tokio::task::block_in_place(|| net::add_routes(adapter.index, &prefixes))?;
+            if let Err(e) = tokio::task::block_in_place(|| net::add_routes(adapter.index, &prefixes)) {
+                if let Some(r) = &pinned {
+                    tokio::task::block_in_place(|| net::unpin_host_route(r));
+                }
+                return Err(e);
+            }
             log::info!("routing {} through the phone", prefixes.join(", "));
         }
         let shared = self.shared.clone();
@@ -721,12 +793,14 @@ impl Engine {
                 log::error!("network stack stopped: {e:#}");
             }
         });
-        Ok(Tunnel { stack, pinned })
+        Ok(Tunnel { stack, pinned, default_route })
     }
 
     /// Remove the adapter (Windows falls back to its normal network) and the adb forward.
-    async fn take_down(&self, tunnel: &mut Option<Tunnel>, link: &mut Option<Link>) {
+    async fn take_down(&self, tunnel: &mut Option<Tunnel>, forced: &mut net::ForcedRouting, link: &mut Option<Link>) {
         self.shared.port.store(0, Relaxed);
+        // Other networks get their routes back before the adapter goes away.
+        tokio::task::block_in_place(|| forced.apply(None));
         if let Some(t) = tunnel.take() {
             t.stack.abort();
             if let Some(r) = &t.pinned {
